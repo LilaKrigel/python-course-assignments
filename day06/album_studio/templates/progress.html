@@ -1,0 +1,18 @@
+{% extends "layout.html" %}
+{% block head %}<meta http-equiv="refresh" content="1">{% endblock %}
+{% block title %}{{ job.title }} · Album Studio{% endblock %}
+{% block content %}
+<div class="progress-screen">
+  <h2>{{ job.title }}</h2>
+  <p>{{ job.detail }}</p>
+  {% if job.total %}
+    <div class="bar"><div style="width: {{ (100 * job.done / job.total)|round(1) }}%"></div></div>
+  {% else %}
+    <div class="bar indeterminate"><div></div></div>
+  {% endif %}
+  <div class="progress-detail">
+    <span>{{ job.message }}</span>
+    <span>{% if job.eta %}about {{ job.eta|duration }} left{% endif %}</span>
+  </div>
+</div>
+{% endblock %}
