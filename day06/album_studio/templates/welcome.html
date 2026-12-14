@@ -6,6 +6,10 @@
     it stacks similar photos, picks the best ones and helps you choose what goes into the album.
     Your original photos are never changed.</p>
   <div class="open-card">
+    {% if open_project %}
+      <a class="btn big continue-btn" href="{{ url_for('index') }}" title="{{ open_project.folder }}">Continue with {{ open_project.folder.name }} →</a>
+      <div class="or">or open another folder</div>
+    {% endif %}
     <form method="post" action="{{ url_for('pick_folder') }}">
       <button class="btn primary big">Choose photo folder…</button>
       <span class="hint pick-hint">A folder window opens (it may be behind this one).</span>

@@ -114,8 +114,12 @@ def recognise(embeddings, groups):
         return []
     names = species_names()
     category_probs = probabilities(embeddings, [text.describe(CATEGORY_PROMPTS[c]) for c in CATEGORIES])
+    shows_animals = category_probs.argmax(axis=1) == 0
     species_classes = [text.describe([species_prompt(s)]) for s in names] + \
                       [text.describe([p]) for p in UNKNOWN_SPECIES_PROMPTS]
+    # Every photo's species probabilities in one multiplication (each row on its own, so the same
+    # as working them out group by group, which took 2/3 of a step 2 page's time)
+    species_probs = probabilities(embeddings, species_classes)
     subjects = []
     for ids in groups:
         mean = category_probs[ids].mean(axis=0)
@@ -125,8 +129,8 @@ def recognise(embeddings, groups):
             log.debug("group of photos %s: %s (categories: %s)", ids, category, shares)
             subjects.append(category)
             continue
-        animal_ids = [i for i in ids if category_probs[i].argmax() == 0] or ids  # the frames showing animals
-        votes = probabilities(embeddings[animal_ids], species_classes).mean(axis=0)
+        animal_ids = [i for i in ids if shows_animals[i]] or ids  # the frames showing animals
+        votes = species_probs[animal_ids].mean(axis=0)
         best = int(votes.argmax())
         known = best < len(names) and votes[best] >= SPECIES_MIN_CONFIDENCE
         best_name = names[best] if best < len(names) else "an unknown species"

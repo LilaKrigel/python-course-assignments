@@ -114,6 +114,7 @@ def test_search(library, folder, path):
     shown = [j for j in range(len(library)) if library.problem(j) == ""]
     assert i in shown, f"step 1 hides this photo as {library.problem(i)}: it cannot be found"
     similarity = search.scores(library.embedding, words)
+    assert search.clearly_shown(library.embedding, shown, similarity),         "the page would say that no photo clearly shows these words"
     found = search.matches(similarity, shown)
     best = found[0]
     assert i in found, (f"similarity {similarity[i]:.3f}, number {sorted(shown, key=lambda j: -similarity[j]).index(i) + 1} "

@@ -21,6 +21,14 @@ def test_a_good_photo_has_no_problem():
     assert library_with().problem(0) == ""
 
 
+def test_the_photos_with_problems_are_found_once(monkeypatch):
+    lib = make_library(".", [{"emb": photo(*LION)}, {"emb": photo(*LION), "sharpness": 10},
+                             {"emb": photo(*LION), "brightest": 30}])
+    assert lib.with_problems == {1, 2}
+    monkeypatch.setattr(lib, "problem", lambda i: pytest.fail("checked again"))
+    assert lib.with_problems == {1, 2}
+
+
 @pytest.mark.parametrize("values, problem", [
     ({"clipped": 0.95}, "blank"),                         # lens cap, totally burnt out
     ({"brightest": 30}, "dark"),                          # even the brightest parts are dark
@@ -99,6 +107,23 @@ def test_sharper_photos_get_a_higher_quality():
 def test_rank01_spreads_values_from_0_to_1_in_order():
     assert list(analysis.rank01(np.array([5.0, 1.0, 3.0]))) == [1.0, 0.0, 0.5]
     assert list(analysis.rank01(np.array([7.0]))) == [0.0]
+
+
+def test_rank01_gives_equal_values_the_same_rank():
+    assert list(analysis.rank01(np.array([3.0, 1.0, 3.0, 7.0]))) == [0.5, 0.0, 0.5, 1.0]
+    assert list(analysis.rank01(np.array([18e6] * 4))) == [0.5] * 4
+
+
+def test_rank01_one_photo_of_another_camera_is_not_pushed_to_the_end():
+    """4 camera photos and one phone photo with a little more pixels: the phone photo is above
+    them all (1.0), the camera photos in the middle of their places (0.375), not at 0."""
+    assert list(analysis.rank01(np.array([24.0, 24.0, 24.1, 24.0, 24.0]))) == [0.375, 0.375, 1.0, 0.375, 0.375]
+
+
+def test_photos_of_one_camera_are_ranked_by_sharpness_not_by_time():
+    """Found by branch coverage: with equal pixel counts, the last photo of the trip came first."""
+    lib = make_library(".", [{"emb": photo(*LION), "sharpness": s} for s in (400, 100, 110, 300)])
+    assert list(np.argsort(-lib.quality)) == [0, 3, 2, 1]  # before the fix: 3, 0, 2, 1 (the last one first)
 
 
 # ---------- Measuring sharpness on generated images ----------

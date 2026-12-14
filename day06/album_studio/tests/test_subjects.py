@@ -69,3 +69,37 @@ def test_the_species_list_file(monkeypatch):
     prompts = subjects.all_prompts()
     assert len(prompts) == len(set(prompts))  # no description twice
     assert subjects.species_prompt("lion") in prompts
+
+
+# ---------- The cache of text embeddings (TextEmbeddings), with a fake model ----------
+
+class FakeClip:
+    def __init__(self):
+        self.embedded = []
+
+    def embed_prompts(self, prompts):
+        self.embedded += prompts
+        return np.eye(4)[:len(prompts)]
+
+
+def test_text_embeddings_are_cached_and_the_model_is_used_only_for_new_words(tmp_path, monkeypatch):
+    clip = FakeClip()
+    monkeypatch.setattr(subjects, "TEXT_CACHE", tmp_path / "text_embeddings.npz")
+    monkeypatch.setattr(subjects.Clip, "get", lambda: clip)
+    first = subjects.TextEmbeddings()                       # no cache file yet
+    assert first.missing(["a lion", "a zebra"]) == ["a lion", "a zebra"]
+    first.compute(["a lion", "a zebra"])
+    assert clip.embedded == ["a lion", "a zebra"]
+    again = subjects.TextEmbeddings()                       # read back from the file
+    assert again.missing(["a lion", "a zebra"]) == []
+    again.compute(["a lion"])                               # nothing new: the model is not used
+    assert clip.embedded == ["a lion", "a zebra"]
+    assert np.allclose(again.describe(["a lion", "a zebra"]), [2 ** -0.5, 2 ** -0.5, 0, 0])
+
+
+def test_text_embeddings_of_another_image_model_are_not_used(tmp_path, monkeypatch):
+    monkeypatch.setattr(subjects, "TEXT_CACHE", tmp_path / "text_embeddings.npz")
+    monkeypatch.setattr(subjects.Clip, "get", lambda: FakeClip())
+    subjects.TextEmbeddings().compute(["a lion"])
+    monkeypatch.setattr(subjects, "MODEL_NAME", "another model")
+    assert subjects.TextEmbeddings().missing(["a lion"]) == ["a lion"]

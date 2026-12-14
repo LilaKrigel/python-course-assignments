@@ -50,9 +50,10 @@
     <p class="search-line">
       {%- if not english %}<span class="search-warning">The image model understands English words: try
         “sunset” or “people in a car”.</span>
-      {%- elif all_groups %}<b>{{ all_groups }} group{{ 's' if all_groups != 1 }}</b> match “{{ q }}”, best first.
+      {%- elif not clear and all_groups %}<span class="search-warning">No photo clearly shows “{{ q }}”:</span>
+        these <b>{{ all_groups }} group{{ 's' if all_groups != 1 }}</b> are only the closest. <a href="{{ fewer_link }}">Hide them</a>
+      {%- elif all_groups and clear %}<b>{{ all_groups }} group{{ 's' if all_groups != 1 }}</b> match “{{ q }}”, best first.
         {%- if more %} <a href="{{ fewer_link }}">Show only the best</a>{% else %} <a href="{{ more_link }}">Show more</a>{% endif %}
-        <span class="hint-inline">If nothing in your photos fits, these are the closest ones.</span>
       {%- endif %}
     </p>
   {% elif recent or examples %}
@@ -163,6 +164,9 @@
         No {{ subject_label ~ ' ' if subject }}photos picked yet. <a href="{{ link(show='all') }}">Show all</a>
       {% elif show == 'unpicked' %}
         Every {{ subject_label ~ ' ' if subject }}group has a picked photo. <a href="{{ link(show='all') }}">Show all</a>
+      {% elif q and not clear %}
+        No photo clearly shows “{{ q }}”: your photos probably have none.
+        <a href="{{ more_link }}">Show the closest photos anyway</a> · <a href="{{ clear_search }}">Show all photos</a>
       {% elif q %}
         Nothing {{ ('of ' ~ subject_label ~ ' ') if subject }}matches “{{ q }}”.
         {% if subject %}<a href="{{ all_link }}">Search all subjects</a>{% else %}<a href="{{ clear_search }}">Show all photos</a>{% endif %}

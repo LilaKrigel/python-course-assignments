@@ -120,9 +120,18 @@ Inside the photo folder, in a hidden `.album_studio` folder:
 `project.json` (your choices in each step). Each save first writes a temporary file and then
 replaces `project.json`, keeping the previous version as `project.json.bak`, so a crash while
 saving never leaves a damaged file (if it is damaged anyway, the backup is used).
+`analysis.npz` is saved the same safe way. Files that could not be opened are listed in
+`damaged.json`, so they are not read again each time (a file that is replaced is read again).
 Delete this folder to start a project from scratch. The exported album is in `album_export`.
 Next to the app, `text_embeddings.npz` keeps what the model learned about the subject names
 and the words you searched for (the same for every folder). Recent searches are in `project.json`.
+`model_cache/` next to the app holds the image models converted for the graphics chip (about
+700 MB; delete it to convert them again).
+
+**The graphics chip.** With `openvino` installed (see `requirements.txt`) and an Intel graphics
+chip (e.g. Intel Arc), the image models run there: a new folder is analysed 2-3x faster. The first
+analysis after installing converts the models (half a minute). To use only the processor, start
+the app with the environment variable `ALBUM_STUDIO_DEVICE=cpu`.
 
 ## How it is built
 
@@ -135,6 +144,7 @@ form in the background and swaps in the new page content, so a click (e.g. ♡) 
 run.py                     starts the local web server and opens the browser
 studio/                    the business logic, plus the Flask routes
   analysis.py              reads photos once: date, sharpness, CLIP embedding, thumbnail (cached)
+  accelerate.py            runs the image models on the graphics chip (OpenVINO), if there is one
   subjects.py              recognises what's in a group: species, people, views (from the embeddings)
   search.py                search in your own words: which photos fit the words best (from the embeddings)
   species_africa.txt       the animals subjects.py knows
@@ -170,6 +180,7 @@ The pages are:
 | Address | Page |
 |---|---|
 | `/` | welcome (or the open project) |
+| `/folders` | the welcome page also while a folder is open (the logo leads here), with *Continue with …* |
 | `/progress` | progress while the photos are analysed (or a step prepares) |
 | `/step/<id>` | a step's main page, e.g. `/step/group?show=stacks`, `/step/pick?subject=lion&order=quality`, `/step/pick?q=sunset` |
 | `/step/<id>/<page>` | another page of a step, e.g. `/step/group/stack/412`, `/step/pick/group/412?subject=lion`, `/step/export/sheet` |
@@ -178,14 +189,16 @@ The pages are:
 
 ### Tests
 
-The business logic has its own tests (pytest), with made-up photo data and a fake image model,
-so they need no photos and take about 3 seconds:
+The app has its own tests (pytest), with made-up photo data and a fake image model, so they need
+no photos and take about 15 seconds. They run 95% of the app's lines; the rest runs the real image models
+(on the processor or the graphics chip), which the photo dataset checks:
 
 ```
 pip install -r requirements-dev.txt
 python -m pytest tests
 python -m pytest tests --dataset                # also the photo dataset: real images, real image model
 python -m pytest tests --dataset=D:/my_dataset   # a dataset of your own photos
+python -m pytest tests --cov=studio --cov-branch --cov-report=html:../coverage_report   # coverage, as a web page
 ```
 
 A photo dataset holds photos in folders named after the answer the app must give (e.g.
@@ -194,7 +207,8 @@ made first if the folder does not exist (drawn photos and fakes made from them),
 your own photos. See [tests/README.md](tests/README.md).
 
 See [../../day05/README.md](../../day05/README.md) for what they check, and
-[../README.md](../README.md) for the tests of the search (`tests/test_search.py`).
+[../README.md](../README.md) for the tests of the search, the web pages and the analysis of a
+folder (`tests/test_search*.py`, `tests/test_pages.py`, `tests/test_analyse_folder.py`).
 
 ### Adding a step
 

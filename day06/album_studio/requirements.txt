@@ -3,5 +3,8 @@ numpy
 pillow
 open_clip_torch
 torchvision
+# runs the image models on the graphics chip (Intel Arc and other Intel graphics), 2-3x faster
+# analysis; without it they run on the processor:
+openvino
 # optional, only needed for iPhone .HEIC photos:
 # pillow-heif

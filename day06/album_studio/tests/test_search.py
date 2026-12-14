@@ -177,3 +177,53 @@ def test_the_first_search_waits_for_the_model(setup, new_words, monkeypatch):
     job.thread.join(5)
     assert job.finished and job.error is None and new_words == ["sunset"]
     assert picking.prepare(project, {"q": ""}) is None
+
+
+def test_new_words_need_the_model_and_known_words_do_not(monkeypatch):
+    from studio import subjects
+    from studio.analysis import Clip
+    assert not search.needs_model("zebra")                          # the fake model knows every text
+    monkeypatch.setattr(subjects.text, "missing", lambda prompts: list(prompts))
+    assert search.needs_model("zebra")
+    monkeypatch.setattr(Clip, "_instance", None)
+    assert not search.model_loaded()
+    monkeypatch.setattr(Clip, "_instance", object())
+    assert search.model_loaded()
+
+
+def test_new_words_are_embedded_as_a_photo_caption(monkeypatch):
+    from studio import subjects
+    computed = []
+    monkeypatch.setattr(subjects.text, "compute", computed.extend)
+    search.embed("lions sleeping")
+    assert computed == ["a photo of lions sleeping"] + search.NEUTRAL  # (once: see clearly_shown)
+
+
+# ---------- Does any photo clearly show the words? ----------
+
+def test_nothing_is_listed_when_no_photo_clearly_shows_the_words(setup):
+    project, _, picking = setup
+    assert keys(picking, project, q="giraffe") == []          # only the closest would be found
+    assert keys(picking, project, q="giraffe", more="1") != []  # "Show the closest photos anyway"
+    _, data = picking.main_page(project, {"q": "giraffe"})
+    assert data["clear"] is False
+    _, data = picking.main_page(project, {"q": "zebra"})
+    assert data["clear"] is True
+
+
+@pytest.mark.parametrize("fit, neutral, clear", [
+    (0.30, 0.20, True),    # fits the words 0.10 better than "a photo": shows them
+    (0.17, 0.18, False),   # "sunset" in a living room: fits "a photo" as well (-0.012 on real photos)
+    (0.251, 0.20, True),   # just enough (CLEAR_LIFT 0.05)
+    (0.249, 0.20, False),
+])
+def test_a_photo_clearly_shows_the_words_when_they_fit_better_than_a_caption_that_says_nothing(
+        monkeypatch, fit, neutral, clear):
+    from studio import subjects
+    monkeypatch.setattr(subjects.text, "describe", lambda prompts: np.array([1.0, 0.0]))  # every neutral caption
+    embeddings = np.array([[neutral, 0.0], [0.0, 0.0]])  # photo 0 fits "a photo" this much
+    assert search.clearly_shown(embeddings, [0, 1], np.array([fit, 0.0])) is clear
+
+
+def test_no_photos_show_nothing():
+    assert search.clearly_shown(np.zeros((0, 2)), [], np.zeros(0)) is False

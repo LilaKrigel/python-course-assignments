@@ -9,6 +9,7 @@ corrections are saved per photo file, so they survive regrouping in step 1.
 The first half is the business logic; the second half prepares the web pages and reads their forms.
 """
 import logging
+import threading
 from collections import Counter
 from datetime import datetime
 from urllib.parse import urlencode
@@ -33,6 +34,7 @@ MINOR_MIN = 2
 # The main page's settings, kept in its URLs. q: the search words; more: "1" to show more search
 # results. Without a search, the order is the trip order; with one, best match first.
 DEFAULTS = {"subject": "", "show": "all", "order": "time", "q": "", "more": ""}
+MAX_REMEMBERED = 8  # recognition results kept (each a list of subjects, one per group)
 
 
 class PickPhotosStep(Step):
@@ -45,8 +47,26 @@ class PickPhotosStep(Step):
     def __init__(self, grouping):
         self.grouping = grouping  # step 1: its groups and the photos it hides
         self.job = None
+        self.recognised_before = {"library": None, "results": {}}
+        self.recognising = threading.Lock()
 
     # ---------- Business logic ----------
+
+    def recognise(self, lib, groups):
+        """subjects.recognise(), remembered: the same photos always get the same subjects, but every
+        page and button of steps 2 and 3 needs them. Kept for the open folder's last few groupings
+        (step 1 changes them, hiding photos changes them). The server answers requests in parallel
+        threads, so one at a time may change what is remembered."""
+        key = tuple(map(tuple, groups))
+        with self.recognising:
+            memo = self.recognised_before
+            if memo["library"] is not lib:  # another folder (or the same one opened again)
+                memo["library"], memo["results"] = lib, {}
+            if key not in memo["results"]:
+                if len(memo["results"]) >= MAX_REMEMBERED:
+                    del memo["results"][next(iter(memo["results"]))]  # the oldest
+                memo["results"][key] = subjects.recognise(lib.embedding, groups)
+            return memo["results"][key]
 
     def picked_files(self, project):
         return set(project.step_state(self.id).get("picked", []))
@@ -64,9 +84,9 @@ class PickPhotosStep(Step):
         bad, groups = self.grouping.hidden(project), self.grouping.groups(project)
         visible = [[i for i in g if i not in bad] for g in groups]
         pairs = [(g, ids) for g, ids in zip(groups, visible) if ids]
-        recognised = subjects.recognise(lib.embedding, [ids for _, ids in pairs])
+        recognised = self.recognise(lib, [ids for _, ids in pairs])
         large = [i for _, ids in pairs if len(ids) >= MIXED_MIN for i in ids]
-        per_photo = dict(zip(large, subjects.recognise(lib.embedding, [[i] for i in large])))
+        per_photo = dict(zip(large, self.recognise(lib, [[i] for i in large])))
         picked, skipped = self.picked_files(project), self.hidden_files(project)
         corrections = state.get("subjects", {})
         cards = []
@@ -231,8 +251,9 @@ class PickPhotosStep(Step):
         # The Hidden tab counts the hidden groups; everywhere else they are left out
         active = [c for c in cards if not c["dismissed"]]
         pool = [c for c in cards if c["dismissed"]] if show == "hidden" else active
+        clear = True  # without a search, or when some photo clearly shows the words
         if settings.get("q"):  # a search: only the groups with matching photos (the chips count them)
-            pool = self.search(project, pool, settings["q"], wide=bool(settings.get("more")))
+            pool, clear = self.search(project, pool, settings["q"], wide=bool(settings.get("more")))
         groups_of, picked_of = Counter(), Counter()
         for c in pool:
             for s in {c["subject"], *c["minor"]}:
@@ -260,14 +281,21 @@ class PickPhotosStep(Step):
                       [(c["key"], focus) for c, focus in listed])
         return {"cards": cards, "active": active, "pool": pool, "listed": listed, "groups_of": groups_of,
                 "picked_of": picked_of, "in_category": in_category, "species": species,
-                "subject_order": subject_order}
+                "subject_order": subject_order, "clear": clear}
 
     @staticmethod
     def search(project, pool, query, wide=False):
-        """The cards of pool with photos that match the search words, each with "found" (its
-        matching photos, best first) and "score" (how well its best photo fits)."""
+        """(The cards of pool with photos that match the search words, each with "found" (its
+        matching photos, best first) and "score" (how well its best photo fits); whether a photo
+        clearly shows the words). When none does, no card is listed, unless wide ("Show the
+        closest photos anyway")."""
         similarity = search.scores(project.library.embedding, query)
-        hits = set(search.matches(similarity, [i for c in pool for i in c["photos"]], wide))
+        ids = [i for c in pool for i in c["photos"]]
+        clear = search.clearly_shown(project.library.embedding, ids, similarity)
+        if not clear and not wide:
+            log.debug("search %r: no photo clearly shows it", query)
+            return [], False
+        hits = set(search.matches(similarity, ids, wide))
         result = []
         for c in pool:
             found = sorted((i for i in c["photos"] if i in hits), key=lambda i: -similarity[i])
@@ -275,7 +303,7 @@ class PickPhotosStep(Step):
                 result.append({**c, "found": found, "score": float(similarity[found[0]])})
         log.debug("search %r: %d of %d groups match: %s", query, len(result), len(pool),
                   [(c["key"], c["found"]) for c in result])
-        return result
+        return result, clear
 
     @staticmethod
     def cover(card, focus):
@@ -378,7 +406,7 @@ class PickPhotosStep(Step):
             "show": show, "order": order, "show_options": SHOW_OPTIONS,
             "order_options": [(v, n) for v, n in ORDER_OPTIONS if v != "match" or query],
             # the search
-            "q": query, "more": settings["more"], "english": search.is_english(query),
+            "q": query, "more": settings["more"], "english": search.is_english(query), "clear": info["clear"],
             "search_show": show if show != "all" else "",
             "clear_search": link(q="", more="", order="time" if order == "match" else order),
             "more_link": link(more="1"), "fewer_link": link(more=""),

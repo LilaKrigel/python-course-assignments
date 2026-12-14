@@ -6,6 +6,8 @@ browser is sent back to the page (post/redirect/get), which shows the new state 
 """
 import io
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 from flask import Flask, abort, flash, redirect, render_template, request, send_file, url_for
@@ -49,6 +51,13 @@ def index():
     return render_template("welcome.html", recent=recent_folders(), steps=STEPS)
 
 
+@app.get("/folders")
+def choose_folder():
+    """The first page, also while a folder is open (the Album Studio logo leads here): open another
+    folder, or continue with the open one. Nothing is closed: choices are saved after every change."""
+    return render_template("welcome.html", recent=recent_folders(), steps=STEPS, open_project=current["project"])
+
+
 @app.post("/open")
 def open_folder():
     folder = Path(request.form.get("folder", "").strip().strip('"'))
@@ -60,16 +69,40 @@ def open_folder():
     return redirect(url_for("progress"))
 
 
+# The folder window, run as a small program of its own (see ask_folder)
+FOLDER_WINDOW = """
+import tkinter
+from tkinter import filedialog
+root = tkinter.Tk()
+root.withdraw()
+root.attributes("-topmost", True)
+print(filedialog.askdirectory(title="Choose the folder with your photos") or "", end="")
+root.destroy()
+"""
+
+
+def ask_folder():
+    """Show the folder window and return the chosen folder ("" if none was chosen), or None if the
+    window could not be shown. tkinter only works in the main thread of a program, but the server
+    answers every request in a new thread: there it failed now and then ("main thread is not in
+    main loop", and "Tcl_AsyncDelete: async handler deleted by the wrong thread", which can end the
+    app). So the window runs in a Python process of its own, in that process's main thread."""
+    try:
+        result = subprocess.run([sys.executable, "-c", FOLDER_WINDOW], capture_output=True,
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"},  # folder names in any language
+                                encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
 @app.post("/pick-folder")
 def pick_folder():
-    """Show the Windows folder picker (the app runs on this computer, so it appears here)."""
-    import tkinter
-    from tkinter import filedialog
-    root = tkinter.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    folder = filedialog.askdirectory(title="Choose the folder with your photos")
-    root.destroy()
+    """Show the folder window (the app runs on this computer, so it appears here)."""
+    folder = ask_folder()
+    if folder is None:
+        flash("The folder window could not be opened. Type or paste the folder's path instead.", "error")
+        return redirect(url_for("index"))
     if not folder:
         return redirect(url_for("index"))
     current["project"] = Project(folder)

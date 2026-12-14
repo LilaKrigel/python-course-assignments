@@ -15,7 +15,7 @@ APP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(APP))
 
 from studio import project as project_module  # noqa: E402
-from studio import subjects  # noqa: E402
+from studio import search, subjects  # noqa: E402
 from studio.analysis import Library  # noqa: E402
 from studio.project import Project  # noqa: E402
 from studio.steps.export import ExportStep  # noqa: E402
@@ -74,6 +74,8 @@ class FakeText:
         for name in SPECIES:
             if prompts == [subjects.species_prompt(name)]:
                 return axis(name)
+        if len(prompts) == 1 and prompts[0] in search.NEUTRAL:  # "a photo": says nothing about a photo
+            return np.eye(DIM)[NOTHING]
         if len(prompts) == 1 and prompts[0].startswith("a photo of "):  # search words (search.py):
             names = [w for w in prompts[0].split()[3:] if w in AXES]   # "a photo of lion" -> lion
             v = sum(axis(n) for n in names) if names else np.eye(DIM)[NOTHING]

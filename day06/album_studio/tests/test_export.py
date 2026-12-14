@@ -105,3 +105,19 @@ def test_an_unknown_order_is_refused(setup):
     project, _, _, export = setup
     with pytest.raises(ValueError, match="Unknown order"):
         export.form_action(project, "set_order", MultiDict({"order": "random"}))
+
+
+def test_saving_while_the_album_is_being_saved_is_refused(setup):
+    project, _, picking, export = setup
+    pick(picking, project, 0)
+    export.job = type("StillSaving", (), {"finished": False})()
+    with pytest.raises(ValueError, match="being saved already"):
+        export.action(project, "export", {"page": ""})
+
+
+def test_an_unknown_page_or_button_of_step_3(setup):
+    project, _, _, export = setup
+    with pytest.raises(LookupError):
+        export.page(project, "nonsense", {})
+    with pytest.raises(KeyError, match="no action 'nonsense'"):
+        export.form_action(project, "nonsense", MultiDict())

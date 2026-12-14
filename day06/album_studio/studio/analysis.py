@@ -4,15 +4,20 @@ Every step of the album works on these results. They are cached in
 <photo folder>/.album_studio/, so a folder is only analysed the first time it is opened.
 """
 import hashlib
+import json
 import logging
 import os
+import threading
 import time
-from concurrent.futures import ProcessPoolExecutor
+import zipfile
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
+
+from . import accelerate
 
 log = logging.getLogger(__name__)  # debug lines: shown by the tests when a test fails
 
@@ -84,6 +89,12 @@ NOT_CHECKED = -1.0
 # poorly (16 threads were only 20% faster than 6), so 4 processes check 2.3x more photos per
 # second than 1 (measured on a 22-thread computer). One process per 5 threads, at most 4.
 SLOW_WORKERS = max(1, min(4, (os.cpu_count() or 1) // 5))
+# Threads that read the next photos while the image model looks at the current ones. Reading
+# takes 0.2 s per photo, the model 0.7-1 s; 4 threads read a batch 3.3x faster than 1.
+READ_THREADS = 4
+# (The image model itself is not split into processes, unlike the detector: it uses the cores well.
+# 4 processes of 4 threads encoded only 8% more photos per second than 1 of 16, for 4 copies of
+# the model, 1.7 GB each.)
 
 # The large model is much better at telling similar animals apart than ViT-B-32
 MODEL_NAME = "ViT-L-14"
@@ -110,6 +121,16 @@ class Library:
         # Quality 0..1: sharpness matters most, resolution second, blown-out areas cost points
         self.quality = (0.7 * rank01(np.log1p(self.sharpness)) + 0.3 * rank01(self.pixels)
                         - np.maximum(0, self.clipped - 0.1))
+        self._with_problems = None
+
+    @property
+    def with_problems(self):
+        """The ids of the photos that have a problem (see problem()). Worked out once: the values
+        never change, and every page of steps 1-3 needs them (checking all 2046 trip photos each
+        time took a quarter of a step 2 page's time)."""
+        if self._with_problems is None:
+            self._with_problems = frozenset(i for i in range(len(self)) if self.problem(i))
+        return self._with_problems
 
     def __len__(self):
         return len(self.keys)
@@ -189,8 +210,14 @@ class Library:
 
 
 def rank01(values):
-    """Rank values to the range 0 (worst) .. 1 (best)."""
-    return np.argsort(np.argsort(values)) / max(len(values) - 1, 1)
+    """Rank values to the range 0 (worst) .. 1 (best): the share of the other values that are
+    lower. Equal values get the same rank (the average of their places): photos from one camera
+    all have the same pixel count, so resolution must not tell them apart (the earlier argsort
+    ranked them by their place in the trip, favouring the last photos). One phone photo among 2000
+    camera photos is not pushed to the end of the scale either, as it was with one step per value."""
+    _, inverse, counts = np.unique(values, return_inverse=True, return_counts=True)
+    below = np.cumsum(counts) - counts  # how many values are lower
+    return (below + (counts - 1) / 2)[inverse.reshape(-1)] / max(len(values) - 1, 1)
 
 
 def find_images(folder):
@@ -274,12 +301,17 @@ def exposure_metrics(thumb):
 
 
 def box_mean9(a, axis):
-    """Mean of 9 neighbouring pixels along axis (same size as a, edges repeated)."""
+    """Mean of 9 neighbouring pixels along axis (same size as a, edges repeated). The 9 shifted
+    views are added up in place: for whole-number pixel values (all photos) the sums are exact,
+    so the result is the same as the earlier running sum, and 2.1x faster (it took 2/3 of the
+    detailed sharpness check)."""
     pad = np.pad(a, [(4, 4) if ax == axis else (0, 0) for ax in range(2)], mode="edge")
-    c = np.cumsum(pad, axis=axis, dtype=np.float64)
-    c = np.concatenate([np.zeros_like(c.take([0], axis=axis)), c], axis=axis)
-    n = c.shape[axis]
-    return (c.take(range(9, n), axis=axis) - c.take(range(0, n - 9), axis=axis)) / 9
+    n = a.shape[axis]
+    window = (lambda k: pad[k:k + n]) if axis == 0 else (lambda k: pad[:, k:k + n])
+    total = window(0).copy()
+    for k in range(1, 9):
+        total += window(k)
+    return total.astype(np.float64) / 9
 
 
 def reblur(gray, mask):
@@ -367,11 +399,35 @@ class Clip:
         self.model, _, self.preprocess = open_clip.create_model_and_transforms(MODEL_NAME, pretrained=MODEL_WEIGHTS)
         self.model.eval()
         self.tokenizer = open_clip.get_tokenizer(MODEL_NAME)
+        self.on_gpu = None  # the image half compiled for the graphics chip (accelerate.py); False: not possible
 
     def embed_images(self, images):
+        """The photos' embeddings (rows), on the graphics chip when possible (8.5x faster)."""
+        batch = self.torch.stack([self.preprocess(im) for im in images])
+        if self.on_gpu is None:
+            self.on_gpu = self.compile_for_gpu(batch.shape[1:])
+        if self.on_gpu:
+            try:
+                return normalize(accelerate.run_padded(self.on_gpu, batch.numpy(), BATCH_SIZE))
+            except Exception as err:  # e.g. the graphics driver: the processor still works
+                log.warning("the image model failed on the graphics chip (%s): using the processor", err)
+                self.on_gpu = False
         with self.torch.no_grad():
-            emb = self.model.encode_image(self.torch.stack([self.preprocess(im) for im in images]))
+            emb = self.model.encode_image(batch)
         return normalize(emb.numpy())
+
+    def compile_for_gpu(self, image_shape):
+        """The image half of the model for the graphics chip, in batches of BATCH_SIZE, or False."""
+        if not accelerate.device():
+            return False
+        example = self.torch.zeros(BATCH_SIZE, *image_shape)
+        try:
+            model = accelerate.load_model(f"clip-{MODEL_NAME}-{MODEL_WEIGHTS}-{BATCH_SIZE}x{'x'.join(map(str, image_shape))}",
+                                          lambda: self.torch.export.export(self.model.visual, (example,)))
+            return accelerate.compile_for(model, example.shape)
+        except Exception as err:
+            log.warning("cannot run the image model on the graphics chip (%s): using the processor", err)
+            return False
 
     def embed_text(self, prompts):
         """One embedding for a class described by one or more prompts."""
@@ -414,13 +470,77 @@ class Subjects:
                                               box_score_thresh=0.6, min_size=512, max_size=768,
                                               rpn_pre_nms_top_n_test=300, rpn_post_nms_top_n_test=100,
                                               box_detections_per_img=10).eval()
+        # On the graphics chip (accelerate.py): the network that turns the photo into features and
+        # proposes regions (most of the work, 2.2x faster); choosing among the regions and
+        # outlining the subject stay here (their number varies from photo to photo).
+        self.gpu_model = None  # converted once; then compiled per input shape (landscape, portrait, ...)
+        self.on_gpu = {}       # input shape -> compiled model
 
     def main_subject(self, img):
         """Mask (True on the subject) of the largest animal or person in img, or None."""
         with self.torch.no_grad():
-            det = self.model([self.to_tensor(img)])[0]
+            tensor = self.to_tensor(img)
+            det = self.detect_on_gpu(tensor) if self.gpu_model is not False else None
+            if det is None:
+                det = self.model([tensor])[0]
         masks = [m[0].numpy() > 0.5 for m, label in zip(det["masks"], det["labels"]) if int(label) in self.LIVING]
         return max(masks, key=np.sum) if masks else None
+
+    def detect_on_gpu(self, tensor):
+        """What self.model([tensor])[0] finds, with its first stages on the graphics chip; None
+        if that is not possible (then it is not tried again)."""
+        from torchvision.models.detection.rpn import concat_box_prediction_layers
+        try:
+            batch, _ = self.model.transform([tensor])
+            shape = tuple(batch.tensors.shape)
+            if shape not in self.on_gpu:
+                if self.gpu_model is None:
+                    self.gpu_model = self.convert_for_gpu(batch.tensors) if accelerate.device() else False
+                    if self.gpu_model is False:
+                        return None
+                self.on_gpu[shape] = accelerate.compile_for(self.gpu_model, shape)
+            out = self.on_gpu[shape]({0: batch.tensors.numpy()})
+            outputs = [self.torch.from_numpy(out[i].copy()) for i in range(15)]
+            levels, objectness, deltas = outputs[:5], outputs[5:10], outputs[10:]
+            features = dict(zip(["0", "1", "2", "3", "pool"], levels))
+            # the rest of the region proposal network, as in torchvision's RegionProposalNetwork.forward
+            rpn = self.model.rpn
+            anchors = rpn.anchor_generator(batch, levels)
+            per_level = [o[0].shape[0] * o[0].shape[1] * o[0].shape[2] for o in objectness]
+            objectness, deltas = concat_box_prediction_layers(objectness, deltas)
+            proposals = rpn.box_coder.decode(deltas, anchors).view(1, -1, 4)
+            boxes, _ = rpn.filter_proposals(proposals, objectness, batch.image_sizes, per_level)
+            found, _ = self.model.roi_heads(features, boxes, batch.image_sizes)
+            return self.model.transform.postprocess(found, batch.image_sizes, [tensor.shape[-2:]])[0]
+        except Exception as err:  # e.g. the graphics driver: the processor still works
+            log.warning("the subject detector failed on the graphics chip (%s): using the processor", err)
+            self.gpu_model = False
+            return None
+
+    def convert_for_gpu(self, example):
+        """The detector's backbone and region proposal head for OpenVINO (any photo shape), or False."""
+        torch = self.torch
+
+        class FeaturesAndRegions(torch.nn.Module):
+            def __init__(self, model):
+                super().__init__()
+                self.backbone, self.head = model.backbone, model.rpn.head
+
+            def forward(self, x):
+                found = self.backbone(x)
+                levels = [found["0"], found["1"], found["2"], found["3"], found["pool"]]
+                objectness, deltas = self.head(levels)
+                return (*levels, *objectness, *deltas)
+
+        def export():
+            side = (torch.export.Dim("h32", min=2, max=64), torch.export.Dim("w32", min=2, max=64))
+            return torch.export.export(FeaturesAndRegions(self.model).eval(), (example,),
+                                       dynamic_shapes=({2: 32 * side[0], 3: 32 * side[1]},))
+        try:
+            return accelerate.load_model("maskrcnn_resnet50_fpn_v2-features-regions", export)
+        except Exception as err:
+            log.warning("cannot run the subject detector on the graphics chip (%s): using the processor", err)
+            return False
 
 
 def normalize(x):
@@ -467,27 +587,86 @@ class SlowChecks:
             self.pool.shutdown(cancel_futures=True)
 
 
+CACHE_LOCK = threading.Lock()
+
+
+def readable(path):
+    """True if the whole file can be read (then a photo that does not open is really damaged)."""
+    try:
+        with open(path, "rb") as f:
+            while f.read(1 << 20):
+                pass
+        return True
+    except OSError:
+        return False
+
+
 def load_cache(folder):
-    cached = {}
     for cache_file in (folder / STUDIO_DIR / "analysis.npz", folder / OLD_CACHE):
         if cache_file.exists():
-            data = np.load(cache_file)
-            if str(data["model"]) == MODEL_NAME:
-                # read each array once, not once per photo; older caches lack some fields
-                arrays = {f: data[f] for f in FIELDS + SLOW_FIELDS if f in data.files}
-                for i, key in enumerate(data["keys"]):
-                    cached[str(key)] = {f: values[i] for f, values in arrays.items()
-                                        if not (f in SLOW_FIELDS and values[i] == NOT_CHECKED)}
+            cached = {}
+            try:  # (opened here, so it is closed also when np.load fails: Windows cannot replace an open file)
+                with open(cache_file, "rb") as file, np.load(file) as data:
+                    if str(data["model"]) != MODEL_NAME:
+                        return {}
+                    # read each array once, not once per photo; older caches lack some fields
+                    arrays = {f: data[f] for f in FIELDS + SLOW_FIELDS if f in data.files}
+                    for i, key in enumerate(data["keys"]):
+                        cached[str(key)] = {f: values[i] for f, values in arrays.items()
+                                            if not (f in SLOW_FIELDS and values[i] == NOT_CHECKED)}
                 return cached
-    return cached
+            except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as err:
+                # damaged (e.g. a power cut while saving): the folder is analysed again instead of
+                # not opening at all
+                log.warning("cannot read %s (%s): analysing the photos again", cache_file, err)
+    return {}
 
 
 def save_cache(folder, cached):
+    """Write the cache without ever leaving a half-written file (closing the app while saving
+    would otherwise lose the analysis): a temporary file first, really on the disk, which then
+    replaces the old one. Two analyses of the same folder (opened again while it was still being
+    analysed) save one after the other, each with its own temporary file: on Windows, replacing a
+    file while another thread replaces it fails with "Access is denied"."""
     (folder / STUDIO_DIR).mkdir(exist_ok=True)
     keys = [k for k in cached if all(f in cached[k] for f in FIELDS)]
-    np.savez(folder / STUDIO_DIR / "analysis.npz", model=MODEL_NAME, keys=np.array(keys),
-             **{f: np.array([cached[k][f] for k in keys]) for f in FIELDS},
-             **{f: np.array([cached[k].get(f, NOT_CHECKED) for k in keys]) for f in SLOW_FIELDS})
+    target = folder / STUDIO_DIR / "analysis.npz"
+    temp = target.with_name(f"analysis.{os.getpid()}.{threading.get_ident()}.tmp.npz")
+    with CACHE_LOCK:
+        write_cache(target, temp, keys, cached)
+
+
+def write_cache(target, temp, keys, cached):
+    try:
+        with open(temp, "wb") as out:
+            np.savez(out, model=MODEL_NAME, keys=np.array(keys),
+                     **{f: np.array([cached[k][f] for k in keys]) for f in FIELDS},
+                     **{f: np.array([cached[k].get(f, NOT_CHECKED) for k in keys]) for f in SLOW_FIELDS})
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def damaged_file(folder):
+    return folder / STUDIO_DIR / "damaged.json"
+
+
+def load_damaged(folder):
+    """The cache keys of files that could not be opened last time. The key has the file's size
+    and date, so a file that was replaced (e.g. copied again from the card) is tried again."""
+    try:
+        keys = json.loads(damaged_file(folder).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    return {k for k in keys if isinstance(k, str)} if isinstance(keys, list) else set()  # e.g. edited by hand
+
+
+def save_damaged(folder, keys):
+    (folder / STUDIO_DIR).mkdir(exist_ok=True)
+    damaged_file(folder).write_text(json.dumps(sorted(keys), indent=1), encoding="utf-8")
 
 
 def analyse(folder, progress):
@@ -498,34 +677,59 @@ def analyse(folder, progress):
     paths = find_images(folder)
     keys = [cache_key(folder, p) for p in paths]
     cached = load_cache(folder)
-    todo = [i for i, k in enumerate(keys) if k not in cached or not thumb_path(folder, k).exists()]
-    log.debug("analyse %s: %d photos, %d already analysed (cached), %d to read", folder, len(keys),
-              len(keys) - len(todo), len(todo))
+    # Damaged files are remembered, not read again every time the folder is opened
+    known_damaged = load_damaged(folder)
+    damaged = {k for k in keys if k in known_damaged}
+    todo = [i for i, k in enumerate(keys)
+            if k not in damaged and (k not in cached or not thumb_path(folder, k).exists())]
+    log.debug("analyse %s: %d photos, %d already analysed (cached), %d known to be damaged, %d to read", folder,
+              len(keys), len(keys) - len(todo) - len(damaged), len(damaged), len(todo))
+    new = {i for i in todo if keys[i] not in cached}  # the rest only need their thumbnail again
+
+    def read(i):
+        """Read photo i: (i, None) if it is damaged, (i, False) if it cannot be read just now,
+        (i, ()) if only its thumbnail was missing, else (i, its measurements). Runs in a thread:
+        Pillow and numpy let other threads run meanwhile."""
+        try:
+            img, pixels, taken = load_image(paths[i])
+        except MemoryError:
+            return i, False
+        except Exception as err:
+            # Damaged only if the file can be read but is not a photo. A file that cannot be read
+            # (OneDrive not downloaded, locked by another program, a network drive that dropped)
+            # is left out this time and tried again next time.
+            damaged_now = readable(paths[i])
+            log.debug("cannot open %s (%s): %s", paths[i].name, err, "damaged" if damaged_now else "try again next time")
+            return i, None if damaged_now else False
+        save_thumb(img, thumb_path(folder, keys[i]))
+        return i, ((img, *quality_metrics(img), pixels, taken) if i in new else ())
+
+    unreadable = set()  # keys of files that could not be read this time (not damaged)
     started = time.time()
     clip = None
-    broken = []
-    for start in range(0, len(todo), BATCH_SIZE):
-        images, batch = [], []
-        for i in todo[start:start + BATCH_SIZE]:
-            try:
-                img, pixels, taken = load_image(paths[i])
-            except Exception:  # damaged file: leave it out, but tell the user
-                broken.append(paths[i].relative_to(folder).as_posix())
-                continue
-            save_thumb(img, thumb_path(folder, keys[i]))
-            if keys[i] not in cached:
-                sharpness, clipped = quality_metrics(img)
-                images.append(img)
-                batch.append((i, sharpness, clipped, pixels, taken))
-        if images:
-            if clip is None:
-                progress(start, len(todo), "Loading the image model...")
-                clip = Clip.get()
-            for (i, sharpness, clipped, pixels, taken), emb in zip(batch, clip.embed_images(images)):
-                cached[keys[i]] = {"embedding": emb, "sharpness": sharpness, "clipped": clipped,
-                                   "pixels": pixels, "taken": taken}
-        done = min(start + BATCH_SIZE, len(todo))
-        progress(done, len(todo), f"Reading photos ({done} of {len(todo)})", started)
+    added = False
+    batches = [todo[start:start + BATCH_SIZE] for start in range(0, len(todo), BATCH_SIZE)]
+    # The image model is the slow part (2/3 of the time); while it looks at one batch, threads read
+    # the next one, so reading the photos costs no extra time. Only 2 batches are in memory at once.
+    with ThreadPoolExecutor(READ_THREADS) as readers:
+        upcoming = [readers.submit(read, i) for i in batches[0]] if batches else []
+        for n in range(len(batches)):
+            results = [future.result() for future in upcoming]
+            upcoming = [readers.submit(read, i) for i in batches[n + 1]] if n + 1 < len(batches) else []
+            measured = [(i, values) for i, values in results if values]
+            damaged.update(keys[i] for i, values in results if values is None)
+            unreadable.update(keys[i] for i, values in results if values is False)
+            if measured:
+                added = True
+                if clip is None:
+                    progress(n * BATCH_SIZE, len(todo), "Loading the image model...")
+                    clip = Clip.get()
+                embeddings = clip.embed_images([img for _, (img, *_) in measured])
+                for (i, (_, sharpness, clipped, pixels, taken)), emb in zip(measured, embeddings):
+                    cached[keys[i]] = {"embedding": emb, "sharpness": sharpness, "clipped": clipped,
+                                       "pixels": pixels, "taken": taken}
+            done = min((n + 1) * BATCH_SIZE, len(todo))
+            progress(done, len(todo), f"Reading photos ({done} of {len(todo)})", started)
 
     # Exposure is measured on the thumbnails (also for photos analysed by an older version)
     missing = [k for k in keys if k in cached and "middle_brightness" not in cached[k]]
@@ -546,13 +750,20 @@ def analyse(folder, progress):
         for key, score in zip(no_blur, scores):
             cached[key]["blur"] = score
 
-    if todo or missing or no_blur:
+    if added or missing or no_blur:  # only when something was measured (not for a new thumbnail)
         save_cache(folder, cached)
+    if damaged != known_damaged:  # a new damaged file, or one that was deleted or replaced
+        save_damaged(folder, damaged)
+    left_out = damaged | unreadable
+    broken = [p.relative_to(folder).as_posix() for p, k in zip(paths, keys) if k in left_out]
+    # A photo is in the album only if it is analysed and could be read now (its thumbnail exists)
+    ok = [k for k in keys if k in cached and k not in left_out]
+    usable = set(ok)
 
     # Focus on the main animal or person, and softness at half size; slow, so they run in several
     # processes, are saved regularly and continue where they stopped if the app is closed
-    no_focus = [i for i, k in enumerate(keys) if k in cached and "subject_blur" not in cached[k]]
-    no_soft = [i for i, k in enumerate(keys) if k in cached and "softness" not in cached[k]]
+    no_focus = [i for i, k in enumerate(keys) if k in usable and "subject_blur" not in cached[k]]
+    no_soft = [i for i, k in enumerate(keys) if k in usable and "softness" not in cached[k]]
     if no_focus or no_soft:
         with SlowChecks() as checks:
             if no_focus:
@@ -570,5 +781,4 @@ def analyse(folder, progress):
                 if (n + 1) % 200 == 0 or n + 1 == len(no_soft):
                     save_cache(folder, cached)
 
-    ok = [k for k in keys if k in cached]
     return Library(folder, ok, {f: np.array([cached[k][f] for k in ok]) for f in FIELDS + SLOW_FIELDS}, broken)

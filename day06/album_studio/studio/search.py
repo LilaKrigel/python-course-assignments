@@ -9,11 +9,20 @@ and compares them with every photo: one multiplication for the whole folder.
 Which photos match: the ones that fit the words almost as well as the best photo does (within
 BAND). Tried on the 2,046 trip photos, this keeps all 8 sunsets for "sunset" (the next photo is
 far behind), all the lion cubs for "baby animal" and about 250 photos for "zebra", while a fixed
-similarity limit could not: real matches score 0.17 for one search and 0.27 for another. When
-the trip has nothing that fits (no giraffes), the closest photos are still shown, best first;
-the page says so.
+similarity limit could not: real matches score 0.17 for one search and 0.27 for another.
+
+Does anything fit at all? The closest photos are always found, even when nothing in the folder
+shows the words: "sunset" in a safari folder without sunsets found living rooms in warm evening
+light. So the best matches are compared with a caption that says nothing ("a photo"): a photo
+that really shows the words fits them clearly better than that (by CLEAR_LIFT), one that is only
+the closest does not. On 27 searches with a known answer this kept every real match (the weakest,
+"a building", 0.059 better) and caught the clear misses (sunset in the safari folder -0.012,
+birthday cake, city street, beach, snow). It is not perfect: "giraffe" in a trip without giraffes
+still looks like a match (0.131), probably because other long-necked animals are close.
 """
 import logging
+
+import numpy as np
 
 from . import subjects
 from .analysis import Clip
@@ -26,6 +35,9 @@ WIDE_BAND = 0.06  # "Show more": also photos that fit a little less
 MAX_RECENT = 6    # recent searches kept per folder
 EXAMPLES = ["sunset", "baby animals", "people in a car", "a bird flying"]  # shown before the first search
 OWN_PROMPT = ("a photo", "a picture", "an image")
+NEUTRAL = ["a photo", "a picture of something", "an image"]  # captions that say nothing about a photo
+CLEAR_LIFT = 0.05  # how much better than NEUTRAL a photo must fit the words to really show them
+CLEAR_AMONG = 10   # ... one of this many best matches
 
 
 def clean(text):
@@ -46,7 +58,7 @@ def prompt(query):
 
 def needs_model(query):
     """True when these words were never searched before (the model must embed them)."""
-    return bool(subjects.text.missing([prompt(query)]))
+    return bool(subjects.text.missing([prompt(query)] + NEUTRAL))
 
 
 def model_loaded():
@@ -55,7 +67,20 @@ def model_loaded():
 
 def embed(query):
     """Embed the words with the image model and cache them (slow only while the model loads)."""
-    subjects.text.compute([prompt(query)])
+    subjects.text.compute([prompt(query)] + NEUTRAL)
+
+
+def clearly_shown(embeddings, ids, similarity):
+    """True when one of the best matches among ids fits the words clearly better than a caption
+    that says nothing (see the top of this file); False when they are only the closest photos."""
+    if not ids:
+        return False
+    best = sorted(ids, key=lambda i: -similarity[i])[:CLEAR_AMONG]
+    neutral = np.array([subjects.text.describe([p]) for p in NEUTRAL])
+    lift = similarity[best] - (embeddings[best] @ neutral.T).max(axis=1)
+    log.debug("search: the best matches fit the words %.3f better than %r (clearly from %s)", lift.max(),
+              NEUTRAL[0], CLEAR_LIFT)
+    return bool(lift.max() >= CLEAR_LIFT)
 
 
 def scores(embeddings, query):

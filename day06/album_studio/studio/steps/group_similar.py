@@ -98,7 +98,8 @@ class GroupSimilarStep(Step):
             log.debug("hidden: none (the switch is off)")
             return set()
         keep, rejected = set(state.get("keep", [])), set(state.get("rejected", []))
-        hidden = {i for i, f in enumerate(lib.files) if lib.problem(i) and f not in keep or f in rejected}
+        hidden = {i for i in lib.with_problems if lib.files[i] not in keep}
+        hidden.update(i for i, f in enumerate(lib.files) if f in rejected)
         log.debug("hidden: %s (kept by the user: %s, hidden by the user: %s)", sorted(hidden), sorted(keep), sorted(rejected))
         return hidden
 

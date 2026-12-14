@@ -1,4 +1,7 @@
 """Step 2, picking photos (studio/steps/pick_photos.py)."""
+import logging
+import threading
+
 import pytest
 from werkzeug.datastructures import MultiDict
 
@@ -224,3 +227,217 @@ def test_labels_of_subjects_in_the_menu(setup):
     animals = [value for value, _ in data["animal_options"]]
     assert animals[-1] == subjects.OTHER_ANIMALS and "lion" in animals
     assert [value for value, _ in data["other_options"]] == ["people", "views", "other"]
+
+
+# ---------- The other orders, and cases found by branch coverage ----------
+
+def keys_in(picking, project, **changes):
+    return [c["key"] for c, _ in picking.listing(project, settings(**changes))["listed"]]
+
+
+def test_by_subject_animals_first_then_people_and_views(setup):
+    project, _, picking = setup
+    assert keys_in(picking, project, order="subject") == [0, 6, 3, 5]  # lion, wildebeest, people, views
+    _, data = picking.main_page(project, {"order": "subject"})
+    assert [s["title"] for s in data["sections"]] == ["Lion", "Wildebeest", "People", "Views"]
+
+
+def test_best_first_is_one_list_starting_with_the_sharpest_photo(setup):
+    project, _, picking = setup
+    assert keys_in(picking, project, order="quality")[0] == 0  # the lions: photo 1 is the sharpest of all
+    _, data = picking.main_page(project, {"order": "quality"})
+    assert len(data["sections"]) == 1 and data["sections"][0]["title"] == ""
+
+
+def test_an_unknown_show_value_shows_all(setup):
+    _, _, picking = setup
+    assert picking.settings({"show": "nonsense"})["show"] == "all"
+
+
+def test_a_group_with_several_picks_says_so(setup):
+    project, _, picking = setup
+    picking.action(project, "pick", {"photo": 0, "on": True})
+    picking.action(project, "pick", {"photo": 2, "on": True})
+    view = picking.card_view(project, card(picking, project, 0), "lion", settings())
+    assert view["count_text"] == "♥ 2 · 3 photos" and view["picked"] == 2
+
+
+@pytest.mark.parametrize("view", ["group/99", "group/abc", "nonsense"])
+def test_a_page_that_does_not_exist(setup, view):
+    project, _, picking = setup
+    with pytest.raises(LookupError):
+        picking.page(project, view, {})
+
+
+def test_a_hidden_group_has_no_neighbours_in_the_list(setup):
+    project, _, picking = setup
+    picking.form_action(project, "hide", MultiDict({"group": "5", "hide": "1"}))
+    s = settings()
+    assert picking.neighbours(project, 5, s, picking.listing(project, s)) == (None, None, None, 3)
+
+
+def test_a_group_opened_from_a_subject_shows_only_those_photos(setup):
+    project, _, picking = setup
+    _, data = picking.group_page(project, 6, {"subject": "zebra"})
+    assert [p["id"] for p in data["photos"]] == [10, 11] and data["only"] == "Zebra"
+    _, data = picking.group_page(project, 6, {"subject": "zebra", "all": "1"})
+    assert len(data["photos"]) == 12 and data["only"] == ""
+
+
+def test_hiding_a_group_twice_or_showing_a_group_with_nothing_hidden(setup):
+    project, _, picking = setup
+    picking.form_action(project, "hide", MultiDict({"group": "5", "hide": "1"}))
+    assert picking.form_action(project, "hide", MultiDict({"group": "5", "hide": "1"})) == "This group is already hidden"
+    assert picking.form_action(project, "hide", MultiDict({"group": "0", "hide": "0"})) == "Nothing is hidden in this group"
+
+
+@pytest.mark.parametrize("form, error", [
+    ({"group": "99"}, KeyError), ({"photos": "1,abc"}, ValueError), ({"photos": "1,999"}, ValueError),
+    ({"photo": ""}, ValueError),
+])
+def test_hiding_something_that_does_not_exist(setup, form, error):
+    project, _, picking = setup
+    with pytest.raises(error):
+        picking.form_action(project, "hide", MultiDict(form))
+
+
+def test_hiding_two_picked_photos(setup):
+    project, _, picking = setup
+    picking.action(project, "pick", {"photo": 0, "on": True})
+    picking.action(project, "pick", {"photo": 1, "on": True})
+    message, undo = picking.form_action(project, "hide", MultiDict({"photos": "0,1"}))
+    assert message == "2 photos hidden · 2 picked photos left the album" and undo["hide"] == "0"
+
+
+def test_the_target_can_be_removed(setup):
+    project, _, picking = setup
+    picking.form_action(project, "set_target", MultiDict({"target": "20"}))
+    picking.form_action(project, "set_target", MultiDict({"target": ""}))
+    assert picking.get(project)["target"] is None
+
+
+def test_an_unknown_action_is_refused(setup):
+    project, _, picking = setup
+    with pytest.raises(KeyError, match="no action 'nonsense'"):
+        picking.action(project, "nonsense", {})
+
+
+def test_the_first_visit_learns_the_subjects_while_the_progress_page_is_shown(setup, monkeypatch):
+    project, _, picking = setup
+    learned, release = [], threading.Event()
+
+    def compute(prompts):
+        release.wait(5)
+        learned.extend(prompts)
+    monkeypatch.setattr(subjects.text, "missing", lambda prompts: list(prompts))  # nothing learned yet
+    monkeypatch.setattr(subjects.text, "compute", compute)
+    job = picking.prepare(project, {})
+    assert job.title == "Recognising what's in your photos"
+    assert picking.prepare(project, {}) is job  # asked again while it runs: the same job
+    release.set()
+    job.thread.join(5)
+    assert job.finished and job.error is None and learned == subjects.all_prompts()
+
+
+def test_nothing_to_show_before_the_photos_are_read(setup, steps):
+    project, grouping, picking = setup
+    project.library = None
+    assert picking.summary(project) == grouping.summary(project) == steps[2].summary(project) == ""
+
+
+def test_the_results_are_the_same_with_the_log_off(setup, steps, monkeypatch):
+    """Some values are only worked out for the debug log; switched off, nothing else changes."""
+    project, _, picking = setup
+    export = steps[2]
+    picking.action(project, "pick", {"photo": 1, "on": True})
+    results = lambda: (picking.get(project), keys_in(picking, project, q="zebra"), export.get(project))  # noqa: E731
+    with_log = results()
+    for name in ("studio.steps.pick_photos", "studio.search", "studio.steps.export"):
+        monkeypatch.setattr(logging.getLogger(name), "isEnabledFor", lambda level: False)
+    assert results() == with_log
+
+
+def test_groups_of_the_same_subject_share_a_section(new_project, steps):
+    project = new_project(trip())
+    grouping, picking, _ = steps
+    set_groups(project, grouping, [[0, 1], [2], PEOPLE_GROUP, VIEW_GROUP, HERD])  # the lions in 2 groups
+    _, data = picking.main_page(project, {"order": "subject"})
+    assert [(s["title"], len(s["cards"])) for s in data["sections"]] == \
+        [("Lion", 2), ("Wildebeest", 1), ("People", 1), ("Views", 1)]
+
+
+def test_a_wrong_group_or_button_in_step_2(setup):
+    project, _, picking = setup
+    with pytest.raises(ValueError, match="No such group"):
+        picking.form_action(project, "set_subject", MultiDict({"group": "abc", "subject": "lion"}))
+    with pytest.raises(KeyError, match="no action 'nonsense'"):
+        picking.form_action(project, "nonsense", MultiDict())
+
+
+# ---------- Remembering the subjects (found by the efficiency test) ----------
+
+@pytest.fixture
+def recognitions(monkeypatch):
+    """Counts how often the subjects are worked out (each time: the groups, then the photos of the herd)."""
+    calls = []
+    real = subjects.recognise
+    monkeypatch.setattr(subjects, "recognise", lambda embeddings, groups: calls.append(groups) or real(embeddings, groups))
+    return calls
+
+
+def test_the_subjects_are_worked_out_once_for_every_page(setup, recognitions):
+    project, _, picking = setup
+    first = picking.cards(project)
+    for _ in range(3):
+        picking.main_page(project, {})
+        assert picking.cards(project) == first
+    assert len(recognitions) == 2
+
+
+def test_the_subjects_are_worked_out_again_when_the_groups_change(setup, recognitions):
+    project, grouping, picking = setup
+    picking.cards(project)                                    # 2: the groups, and the herd photo by photo
+    grouping.action(project, "ungroup", {"photos": [4]})      # step 1 splits the people
+    assert [c["key"] for c in picking.cards(project)] == [0, 3, 4, 5, 6]
+    assert len(recognitions) == 3                             # the herd is as before: remembered
+    grouping.action(project, "reject", {"photo": 12, "on": True})  # a photo of the herd is hidden as bad
+    assert 12 not in card(picking, project, 6)["all"]
+    assert len(recognitions) == 5                             # the groups and the herd changed
+    grouping.action(project, "merge", {"groups": [1, 2]})     # everything back as it was
+    grouping.action(project, "reject", {"photo": 12, "on": False})
+    assert [c["key"] for c in picking.cards(project)] == [0, 3, 5, 6]
+    assert len(recognitions) == 5                             # still remembered
+
+
+def test_another_folder_has_its_own_subjects(new_project, steps, recognitions):
+    grouping, picking, _ = steps
+    project = new_project(trip())
+    set_groups(project, grouping, [LIONS, PEOPLE_GROUP, VIEW_GROUP, HERD])
+    picking.cards(project)
+    project = new_project(trip(zebras=()))  # the same file names, other photos
+    set_groups(project, grouping, [LIONS, PEOPLE_GROUP, VIEW_GROUP, HERD])
+    assert card(picking, project, 6)["minor"] == {} and len(recognitions) == 4
+
+
+def test_only_the_last_few_groupings_are_remembered(setup, recognitions, monkeypatch):
+    from studio.steps import pick_photos
+    project, _, picking = setup
+    monkeypatch.setattr(pick_photos, "MAX_REMEMBERED", 2)
+    for groups in ([[0], [1]], [[0]], [[1]]):
+        picking.recognise(project.library, groups)
+    assert len(picking.recognised_before["results"]) == 2
+    picking.recognise(project.library, [[0], [1]])  # the oldest was forgotten: worked out again
+    assert len(recognitions) == 4
+
+
+
+def test_pages_asked_at_the_same_time_share_the_remembered_subjects_safely(setup, monkeypatch):
+    """The server answers requests in parallel threads; forgetting the oldest result in two threads
+    at once could fail (KeyError, so an error page). So the remembered results change under a lock:
+    it is held while they are worked out and stored. (Hitting the race itself is too rare to test.)"""
+    project, _, picking = setup
+    held = []
+    monkeypatch.setattr(subjects, "recognise",
+                        lambda embeddings, groups: held.append(picking.recognising.locked()) or [None] * len(groups))
+    picking.recognise(project.library, [[0]])
+    assert held == [True] and not picking.recognising.locked()

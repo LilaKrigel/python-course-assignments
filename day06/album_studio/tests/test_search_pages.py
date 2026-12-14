@@ -93,9 +93,22 @@ def test_the_first_search_shows_the_progress_page(client, monkeypatch):
     monkeypatch.setattr(search, "needs_model", lambda query: query not in embedded)
     monkeypatch.setattr(search, "model_loaded", lambda: False)
     monkeypatch.setattr(search, "embed", embedded.append)
-    response = client.get("/step/pick?q=sunset")
+    response = client.get("/step/pick?q=zebra")
     assert response.status_code == 302 and response.headers["Location"].endswith("/progress")
     server.current["job"].thread.join(5)
     response = client.get("/progress")
-    assert response.status_code == 302 and response.headers["Location"].endswith("/step/pick?q=sunset")
-    assert embedded == ["sunset"] and cards(page(client, "/step/pick?q=sunset")) > 0
+    assert response.status_code == 302 and response.headers["Location"].endswith("/step/pick?q=zebra")
+    assert embedded == ["zebra"] and cards(page(client, "/step/pick?q=zebra")) > 0
+
+
+def test_words_that_no_photo_clearly_shows(client):
+    """"Sunset" in a folder without sunsets found living rooms in warm light: now the page says that
+    no photo clearly shows it, and lists the closest photos only when asked."""
+    html = page(client, "/step/pick?q=giraffe")  # the fake model knows no giraffes
+    assert cards(html) == 0
+    assert "No photo clearly shows “giraffe”: your photos probably have none." in words(html)
+    assert 'href="/step/pick?q=giraffe&amp;more=1">Show the closest photos anyway' in html
+    html = page(client, "/step/pick?q=giraffe&more=1")
+    assert cards(html) > 0
+    assert "No photo clearly shows “giraffe”: these" in words(html) and "are only the closest." in words(html)
+    assert 'href="/step/pick?q=giraffe">Hide them' in html

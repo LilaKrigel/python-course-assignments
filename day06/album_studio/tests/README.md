@@ -2,14 +2,31 @@
 
 ```
 pip install -r requirements-dev.txt
-python -m pytest tests                          the fast tests of the business logic (3 seconds)
+python -m pytest tests                          the fast tests (about 10 seconds)
 python -m pytest tests --dataset                also a photo dataset (tests/dataset)
 python -m pytest tests --dataset=D:/my_dataset  also a photo dataset somewhere else
+python -m pytest tests --cov=studio --cov-branch --cov-report=html:../coverage_report
+                                                the fast tests, and which lines of the app they ran
 ```
 
 **The fast tests** (`test_*.py` except `test_dataset.py`) check every rule of the app with
-made-up analysis values and a fake image model, so they need no photos. `test_search_pages.py`
-also requests the step 2 pages through Flask's test client, as a browser would.
+made-up analysis values and a fake image model, so they need no photos. `test_pages.py` and
+`test_search_pages.py` request the pages through Flask's test client, as a browser would: opening a
+folder, the progress page, every page and button of steps 1 and 3, the search in step 2, the
+photos. `test_analyse_folder.py` analyses a folder of tiny real image files with a fake image model
+and subject detector: the cache (and that it is saved safely), damaged files (remembered, read again
+when replaced), the slow checks that continue where they stopped.
+
+`test_accelerate.py` checks running the models on the graphics chip with a tiny model through
+OpenVINO on the processor, and the fallback when there is no graphics chip or it fails.
+
+**Coverage:** the fast tests run 95% of the app's lines (branch coverage, `--cov-branch` above;
+then open `../coverage_report/index.html`). What they don't run is the real image models, on the
+processor or the graphics chip, which the photo dataset checks. To analyse the dataset again with
+the models (not from its cache), delete `dataset/.album_studio/` first.
+
+Put `--dataset` after `tests` (or write `--dataset=FOLDER`): in `--dataset tests/test_dataset.py`
+the test file is taken as the dataset folder, and only the fast tests run.
 
 **A photo dataset** is checked by `test_dataset.py`: real image files go through the app's real
 analysis and image model. The first run takes one or two minutes (the models are loaded and every

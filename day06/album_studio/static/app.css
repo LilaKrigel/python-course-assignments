@@ -112,6 +112,7 @@ a { color: var(--accent); }
 .open-row { display: flex; gap: 10px; margin-top: 18px; }
 .or { color: var(--muted); font-size: 13px; margin: 18px 0 6px; }
 .pick-hint { margin-left: 12px; }
+.continue-btn { display: flex; width: 100%; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .error { color: var(--danger); margin-top: 10px; font-size: 14px; }
 .recent { margin-top: 24px; display: flex; flex-direction: column; }
 .recent h3, .journey h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 8px; }

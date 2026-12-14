@@ -70,13 +70,23 @@ class Job:
     def __init__(self, title, work, detail=""):
         self.title, self.detail, self.done, self.total, self.message = title, detail, 0, 0, "Starting..."
         self.eta, self.error, self.finished = None, None, False
+        self.stage, self.since = None, None  # the stage the time left is estimated for, and (time, done) at its start
         self.thread = threading.Thread(target=self._run, args=(work,), daemon=True)
         self.thread.start()
 
     def progress(self, done, total, message, started=None):
+        """started: when the stage began (the same value for all its steps); without it, no time left
+        is shown. The time left is measured from the stage's first progress, not from `started`: the
+        first batch also waits for a model to load (a minute or two after a restart), which made
+        "Reading photos (64 of 1148)" say 55 minutes instead of 12."""
         self.done, self.total, self.message = done, total, message
-        if started and done:
-            self.eta = (time.time() - started) / done * (total - done)
+        now = time.time()
+        if started is None:  # e.g. "Loading the image model...": what follows is measured afresh
+            self.stage, self.eta = None, None
+        elif started != self.stage:  # a new stage: no estimate until it has done some work at full speed
+            self.stage, self.since, self.eta = started, (now, done), None
+        elif done > self.since[1]:
+            self.eta = (now - self.since[0]) / (done - self.since[1]) * (total - done)
 
     def _run(self, work):
         try:

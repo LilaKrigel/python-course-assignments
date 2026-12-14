@@ -10,7 +10,7 @@
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="{{ url_for('index') }}"><span class="logo" aria-hidden="true"></span>Album Studio</a>
+    <a class="brand" href="{{ url_for('choose_folder') }}" title="Choose a folder"><span class="logo" aria-hidden="true"></span>Album Studio</a>
     <div class="project-label">
       {% if project and photo_count %}<strong>{{ project.folder.name }}</strong> · {{ photo_count }} photos{% endif %}
     </div>
